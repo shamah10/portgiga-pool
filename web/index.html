@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pool Portgiga</title>
+<style>
+:root{--bg:#f6f7fb;--card:#fff;--txt:#14161f;--fraco:#5b6275;--borda:#e3e6ef;--verde:#0f9d6b;--erro:#c2364b}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1017;--card:#171a24;--txt:#eceef5;--fraco:#9aa1b5;--borda:#272b3a;--verde:#2fd39a;--erro:#ff6b81}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:16px/1.5 system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:24px 16px}
+h1{font-size:1.5rem;margin:0 0 4px}p{color:var(--fraco);margin:0 0 16px}
+.card{background:var(--card);border:1px solid var(--borda);border-radius:14px;padding:16px;margin-bottom:16px}
+label{display:block;font-weight:600;margin-bottom:6px}
+input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--borda);background:var(--bg);color:var(--txt);font:inherit}
+button{margin-top:12px;width:100%;padding:12px;border:0;border-radius:10px;background:var(--verde);color:#fff;font:600 1rem system-ui;cursor:pointer}
+button.parar{background:var(--erro)}
+.grade{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center}
+.grade b{display:block;font-size:1.25rem}.grade span{color:var(--fraco);font-size:.85rem}
+#sit{margin-top:10px;color:var(--fraco);min-height:1.5em}#sit.erro{color:var(--erro)}
+small{color:var(--fraco)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Pool Portgiga</h1>
+  <p>Minere Portgiga direto no navegador. Cada bloco achado pelo pool é dividido entre todo mundo que mandou trabalho, direto no próprio bloco.</p>
+  <div class="card">
+    <label for="end">Seu endereço da rede nova (ptg1q…)</label>
+    <input id="end" autocomplete="off" spellcheck="false" placeholder="ptg1q...">
+    <button id="botao">Começar a minerar</button>
+    <div id="sit"></div>
+  </div>
+  <div class="card grade">
+    <div><b id="vel">-</b><span>velocidade</span></div>
+    <div><b id="ok">0</b><span>cotas aceitas</span></div>
+    <div><b id="dif">-</b><span>dificuldade</span></div>
+  </div>
+  <div class="card" id="totais"><small>carregando estatísticas do pool…</small></div>
+  <p><small>As moedas de um bloco só podem ser gastas 100 blocos depois (cerca de 1 hora e 40 minutos). O navegador minera bem mais devagar que um PC ou uma ESP32, mas ajuda.</small></p>
+</main>
+<script type="module">
+import { bytesHex, cabecalhoDoNotify, alvoDeDificuldade } from './ptg.mjs';
+const $ = (i) => document.getElementById(i);
+const qs = new URLSearchParams(location.search);
+// https (túnel): o WebSocket vem pelo mesmo endereço, em /ws; em http (rede de casa), direto na porta 3334
+function escolherUrlWs(loc, busca) {
+  return busca.get('ws') || (loc.protocol === 'https:' ? `wss://${loc.host}/ws` : `ws://${loc.hostname}:3334`);
+}
+window.escolherUrlWs = escolherUrlWs;   // usado pelos testes
+const urlWs = escolherUrlWs(location, qs);
+const recusas = (window.ptgRecusas = {});  // motivo -> quantas ("trabalho velho" é normal logo depois de um bloco)
+let ws = null, worker = null, ativo = false, id = 0, en1 = null, dif = null, notify = null, en2 = 0, aceitas = 0, usuario = '';
+try { $('end').value = localStorage.getItem('ptg-endereco') || ''; } catch {}
+const sit = (t, erro) => { $('sit').textContent = t; $('sit').className = erro ? 'erro' : ''; };
+const vel = (h) => h > 1e6 ? (h / 1e6).toFixed(2) + ' MH/s' : h > 1e3 ? (h / 1e3).toFixed(1) + ' kH/s' : Math.round(h) + ' H/s';
+const enviar = (method, params) => { ws.send(JSON.stringify({ id: ++id, method, params })); return id; };
+const be32 = (v) => Uint8Array.of(v >>> 24, (v >>> 16) & 255, (v >>> 8) & 255, v & 255);
+
+function trabalhar() {
+  if (!ativo || !notify || dif === null || !en1) return;
+  const ntime = parseInt(notify[7], 16);
+  const cab = cabecalhoDoNotify(notify, en1, be32(en2), ntime, 0);
+  worker.postMessage({ id: notify[0], en2, ntime, cabecalho76Hex: bytesHex(cab.slice(0, 76)), alvoHex: alvoDeDificuldade(dif).toString(16).padStart(64, '0') });
+}
+function conectar() {
+  ws = new WebSocket(urlWs);
+  ws.onopen = () => { sit('conectado, entrando no pool…'); enviar('mining.subscribe', ['navegador-portgiga/1.0']); enviar('mining.authorize', [usuario, '']); };
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.method === 'mining.notify') { notify = m.params; en2 = 0; sit('minerando'); trabalhar(); }
+    else if (m.method === 'mining.set_difficulty') { dif = m.params[0]; $('dif').textContent = dif.toPrecision(3); trabalhar(); }
+    else if (m.id === 1 && m.result) en1 = Uint8Array.from(m.result[1].match(/../g), (x) => parseInt(x, 16));
+    else if (m.id === 2 && !m.result) { sit((m.error && m.error[1]) || 'endereço recusado', true); parar(); }
+    else if (m.id > 2 && m.result === true) { $('ok').textContent = ++aceitas; }
+    else if (m.id > 2 && m.error) { recusas[m.error[1]] = (recusas[m.error[1]] || 0) + 1; if (m.error[0] !== 21) sit('cota recusada: ' + m.error[1], true); }
+  };
+  ws.onclose = () => { if (ativo) { sit('conexão caiu, tentando de novo em 5 s…', true); setTimeout(() => ativo && conectar(), 5000); } };
+}
+function comecar() {
+  usuario = $('end').value.trim();
+  if (!/^(ptg|tptg|bcrt)1q[02-9ac-hj-np-z]{38,58}$/i.test(usuario)) { sit('confira o endereço: ele começa com ptg1q e tem 43 letras', true); return; }
+  try { localStorage.setItem('ptg-endereco', usuario); } catch {}
+  ativo = true; $('botao').textContent = 'Parar'; $('botao').classList.add('parar');
+  worker = new Worker('./minerador.js', { type: 'module' });
+  worker.onmessage = (e) => {
+    const d = e.data;
+    if (d.hps !== undefined) $('vel').textContent = vel(d.hps);
+    // ntime e en2 vêm do próprio trabalho em que a cota foi achada (o notify atual pode já ser outro)
+    if (d.achou) enviar('mining.submit', [usuario, d.id, bytesHex(be32(d.en2)), d.ntime.toString(16).padStart(8, '0'), d.nonce.toString(16).padStart(8, '0')]);
+    if (d.esgotou && notify && d.id === notify[0]) { en2++; trabalhar(); }
+  };
+  conectar();
+}
+function parar() {
+  ativo = false; if (worker) worker.terminate(); worker = null; if (ws) ws.close(); ws = null; notify = null; dif = null; en1 = null;
+  $('botao').textContent = 'Começar a minerar'; $('botao').classList.remove('parar'); $('vel').textContent = '-';
+}
+$('botao').onclick = () => (ativo ? parar() : comecar());
+async function totais() {
+  try {
+    const t = await (await fetch('/api/totais')).json();
+    $('totais').innerHTML = `<div class="grade"><div><b>${vel(t.poder_hs)}</b><span>poder do pool</span></div><div><b>${t.mineradores}</b><span>carteiras minerando</span></div><div><b>${t.blocos}</b><span>blocos achados</span></div></div>`;
+  } catch { $('totais').innerHTML = '<small>estatísticas indisponíveis</small>'; }
+}
+totais(); setInterval(totais, 15000);
+</script>
+</body>
+</html>
