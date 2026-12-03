@@ -3,6 +3,7 @@ import sqlite3
 import threading
 
 JANELA_PODER_S = 600     # o poder é estimado com as cotas dos últimos 10 min
+ATIVO_S = 120           # sem conexão aberta, só conta como minerando quem respondeu nos últimos 2 min
 HISTORICO_S = 3600       # estatísticas guardam 1 h
 PODA_S = 60
 
@@ -123,14 +124,18 @@ class Janela:
         # cotas = respostas aceitas guardadas na janela de divisão (o painel usa no presente de boas-vindas)
         return [{"placa": p, "poder_hs": self._poder(s), "ultima_cota": u, "cotas": n} for p, s, u, n in linhas]
 
-    def ativos(self, agora: float) -> list[dict]:
-        """Quem minerou nos últimos 10 min, por endereço: uma entrada por placa, só com o tipo (o nome é privado)."""
+    def ativos(self, agora: float, conectados: set | None = None) -> list[dict]:
+        """Quem está minerando agora, por endereço: uma entrada por placa, só com o tipo (o nome é privado).
+        Conta a placa com conexão aberta (`conectados` = {(endereco, placa)}) ou que respondeu nos últimos ATIVO_S;
+        o poder continua estimado com os últimos 10 min. Sem isso, um aparelho desligado seguia "minerando" por 10 min."""
         with self._trava:
             linhas = self._db.execute(
-                "select endereco, placa, sum(dificuldade), count(*), min(quando) from historico where quando>=? "
+                "select endereco, placa, sum(dificuldade), count(*), min(quando), max(quando) from historico where quando>=? "
                 "group by endereco, placa order by endereco", (agora - JANELA_PODER_S,)).fetchall()
         grupos: dict[str, list] = {}
-        for endereco, placa, soma, n, desde in linhas:
+        for endereco, placa, soma, n, desde, ultima in linhas:
+            if not ((conectados is not None and (endereco, placa) in conectados) or ultima >= agora - ATIVO_S):
+                continue
             grupos.setdefault(endereco, []).append({"tipo": tipo_de_aparelho(placa), "poder_hs": self._poder(soma),
                                                     "cotas": n, "desde": desde})
         return [{"endereco": e, "placas": sorted(p, key=lambda x: -x["poder_hs"])} for e, p in grupos.items()]

@@ -45,7 +45,9 @@ class ServidorHTTP:
             local = peer in ("127.0.0.1", "::1") and not any(k in cabecalhos for k in ENCAMINHAMENTO)
             if not local:
                 return _json({"erro": "só disponível no próprio servidor"}, 403)
-            return _json(self.janela.ativos(agora))
+            conectados = {(x.endereco, x.placa) for x in list(getattr(self.srv, "sessoes", ()))
+                          if x.endereco and not x.fechada}
+            return _json(self.janela.ativos(agora, conectados))
         return 404, "text/plain", b"nao encontrado"
 
     async def _cliente(self, reader, writer):

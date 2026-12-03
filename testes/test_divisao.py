@@ -107,3 +107,16 @@ class TestJanela(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_ativos_tira_aparelho_desligado(tmp_path):
+    """Celular parado há 5 min não aparece minerando; conectado ou recente aparece."""
+    from ptgpool.divisao import Janela
+    j = Janela(str(tmp_path / "j.sqlite"), 2)
+    agora = 1_000_000.0
+    j.adicionar("ptg1qa", "Celular", 1e-4, agora - 300)    # parou há 5 min
+    j.adicionar("ptg1qb", "Placa_1", 1e-4, agora - 30)     # respondeu agora há pouco
+    j.adicionar("ptg1qc", "Placa_2", 1e-4, agora - 400)    # lenta, mas com conexão aberta
+    ends = {a["endereco"] for a in j.ativos(agora, {("ptg1qc", "Placa_2")})}
+    assert ends == {"ptg1qb", "ptg1qc"}
+    assert {a["endereco"] for a in j.ativos(agora)} == {"ptg1qb"}
